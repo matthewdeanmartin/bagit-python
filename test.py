@@ -90,9 +90,27 @@ class SelfCleaningTestCase(unittest.TestCase):
         if os.name != "posix":
             self.skipTest("Requires POSIX chmod access semantics")
 
-        geteuid = getattr(os, "geteuid", None)
-        if geteuid is not None and geteuid() == 0:
-            self.skipTest("Requires non-root chmod access semantics")
+        probe_dir = tempfile.mkdtemp()
+        probe_file = j(probe_dir, "probe.txt")
+
+        try:
+            write_file_bytes(probe_file, b"probe")
+
+            os.chmod(probe_file, 0)
+            file_read_restricted = not os.access(probe_file, os.R_OK)
+            os.chmod(probe_file, 0o600)
+
+            os.chmod(probe_dir, 0)
+            dir_access_restricted = not os.access(probe_dir, os.R_OK | os.W_OK | os.X_OK)
+            os.chmod(probe_dir, 0o700)
+        finally:
+            shutil.rmtree(probe_dir)
+
+        if not (file_read_restricted and dir_access_restricted):
+            self.fail(
+                "chmod-based permission tests require a POSIX user where chmod can "
+                "remove file and directory access"
+            )
 
 
 @mock.patch(

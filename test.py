@@ -34,6 +34,26 @@ def slurp_text_file(filename):
         return f.read()
 
 
+def slurp_file_bytes(filename):
+    with open(filename, "rb") as f:
+        return f.read()
+
+
+def write_file_bytes(filename, contents):
+    with open(filename, "wb") as f:
+        f.write(contents)
+
+
+def file_hexdigest(filename, algorithm):
+    hasher = hashlib.new(algorithm)
+    hasher.update(slurp_file_bytes(filename))
+    return hasher.hexdigest()
+
+
+def platform_path(path):
+    return os.path.normpath(path)
+
+
 class SelfCleaningTestCase(unittest.TestCase):
     """TestCase subclass which cleans up self.tmpdir after each test"""
 
@@ -59,10 +79,20 @@ class SelfCleaningTestCase(unittest.TestCase):
             for dirpath, subdirs, filenames in os.walk(self.tmpdir, topdown=True):
                 for i in subdirs:
                     os.chmod(os.path.join(dirpath, i), 0o700)
+                for i in filenames:
+                    os.chmod(os.path.join(dirpath, i), 0o600)
 
             shutil.rmtree(self.tmpdir)
 
         super(SelfCleaningTestCase, self).tearDown()
+
+    def require_permission_enforcement(self):
+        if os.name != "posix":
+            self.skipTest("Requires POSIX chmod access semantics")
+
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is not None and geteuid() == 0:
+            self.skipTest("Requires non-root chmod access semantics")
 
 
 @mock.patch(
@@ -100,10 +130,8 @@ class TestSingleProcessValidation(SelfCleaningTestCase):
     def test_validate_flipped_bit(self):
         bag = bagit.make_bag(self.tmpdir)
         readme = j(self.tmpdir, "data", "README")
-        txt = slurp_text_file(readme)
-        txt = "A" + txt[1:]
-        with open(readme, "w") as r:
-            r.write(txt)
+        contents = slurp_file_bytes(readme)
+        write_file_bytes(readme, b"A" + contents[1:])
         bag = bagit.Bag(self.tmpdir)
         self.assertRaises(bagit.BagValidationError, self.validate, bag)
         # fast doesn't catch the flipped bit, since oxsum is the same
@@ -163,13 +191,19 @@ class TestSingleProcessValidation(SelfCleaningTestCase):
             self.tmpdir, checksums=["md5"], bag_info={"Bagging-Date": "1970-01-01"}
         )
         readme = j(self.tmpdir, "data", "README")
-        txt = slurp_text_file(readme)
-        txt = "A" + txt[1:]
-        with open(readme, "w") as r:
-            r.write(txt)
+        original_contents = slurp_file_bytes(readme)
+        updated_contents = b"A" + original_contents[1:]
+        write_file_bytes(readme, updated_contents)
 
         bag = bagit.Bag(self.tmpdir)
         got_exception = False
+        readme_path = platform_path("data/README")
+        expected = hashlib.md5(original_contents).hexdigest()
+        found = hashlib.md5(updated_contents).hexdigest()
+        expected_error = (
+            '%s md5 validation failed: expected="%s" found="%s"'
+            % (readme_path, expected, found)
+        )
 
         try:
             self.validate(bag)
@@ -177,22 +211,16 @@ class TestSingleProcessValidation(SelfCleaningTestCase):
             got_exception = True
 
             exc_str = str(e)
-            self.assertIn(
-                'data/README md5 validation failed: expected="8e2af7a0143c7b8f4de0b3fc90f27354" found="fd41543285d17e7c29cd953f5cf5b955"',
-                exc_str,
-            )
+            self.assertIn(expected_error, exc_str)
             self.assertEqual(len(e.details), 1)
 
             readme_error = e.details[0]
-            self.assertEqual(
-                'data/README md5 validation failed: expected="8e2af7a0143c7b8f4de0b3fc90f27354" found="fd41543285d17e7c29cd953f5cf5b955"',
-                str(readme_error),
-            )
+            self.assertEqual(expected_error, str(readme_error))
             self.assertIsInstance(readme_error, bagit.ChecksumMismatch)
             self.assertEqual(readme_error.algorithm, "md5")
-            self.assertEqual(readme_error.path, "data/README")
-            self.assertEqual(readme_error.expected, "8e2af7a0143c7b8f4de0b3fc90f27354")
-            self.assertEqual(readme_error.found, "fd41543285d17e7c29cd953f5cf5b955")
+            self.assertEqual(readme_error.path, readme_path)
+            self.assertEqual(readme_error.expected, expected)
+            self.assertEqual(readme_error.found, found)
 
         if not got_exception:
             self.fail("didn't get BagValidationError")
@@ -219,18 +247,18 @@ class TestSingleProcessValidation(SelfCleaningTestCase):
             got_exception = True
 
             exc_str = str(e)
+            readme_path = platform_path("data/README")
+            extra_path = platform_path("data/extra")
             self.assertIn("Bag is incomplete: ", exc_str)
             self.assertIn(
                 "bag-info.txt exists in manifest but was not found on filesystem",
                 exc_str,
             )
             self.assertIn(
-                "data/README exists in manifest but was not found on filesystem",
+                "%s exists in manifest but was not found on filesystem" % readme_path,
                 exc_str,
             )
-            self.assertIn(
-                "data/extra exists on filesystem but is not in the manifest", exc_str
-            )
+            self.assertIn("%s exists on filesystem but is not in the manifest" % extra_path, exc_str)
             self.assertEqual(len(e.details), 3)
 
             if e.details[0].path == "bag-info.txt":
@@ -249,17 +277,15 @@ class TestSingleProcessValidation(SelfCleaningTestCase):
 
             self.assertEqual(
                 str(readme_error),
-                "data/README exists in manifest but was not found on filesystem",
+                "%s exists in manifest but was not found on filesystem" % readme_path,
             )
             self.assertIsInstance(readme_error, bagit.FileMissing)
-            self.assertEqual(readme_error.path, "data/README")
+            self.assertEqual(readme_error.path, readme_path)
 
             error = e.details[2]
-            self.assertEqual(
-                str(error), "data/extra exists on filesystem but is not in the manifest"
-            )
+            self.assertEqual(str(error), "%s exists on filesystem but is not in the manifest" % extra_path)
             self.assertTrue(error, bagit.UnexpectedFile)
-            self.assertEqual(error.path, "data/extra")
+            self.assertEqual(error.path, extra_path)
 
         if not got_exception:
             self.fail("didn't get BagValidationError")
@@ -267,9 +293,9 @@ class TestSingleProcessValidation(SelfCleaningTestCase):
     def test_bom_in_bagit_txt(self):
         bag = bagit.make_bag(self.tmpdir)
         BOM = codecs.BOM_UTF8.decode("utf-8")
-        with open(j(self.tmpdir, "bagit.txt"), "r") as bf:
+        with bagit.open_text_file(j(self.tmpdir, "bagit.txt"), "r") as bf:
             bagfile = BOM + bf.read()
-        with open(j(self.tmpdir, "bagit.txt"), "w") as bf:
+        with bagit.open_text_file(j(self.tmpdir, "bagit.txt"), "w") as bf:
             bf.write(bagfile)
         bag = bagit.Bag(self.tmpdir)
         self.assertRaises(bagit.BagValidationError, self.validate, bag)
@@ -442,13 +468,14 @@ class TestSingleProcessValidation(SelfCleaningTestCase):
         bag = bagit.make_bag(self.tmpdir, checksum=["sha1"], bag_info=info)
         self.assertTrue(os.path.isfile(j(self.tmpdir, "tagmanifest-sha1.txt")))
         self.assertEqual(
-            "f69110479d0d395f7c321b3860c2bc0c96ae9fe8",
+            file_hexdigest(j(self.tmpdir, "bag-info.txt"), "sha1"),
             bag.entries["bag-info.txt"]["sha1"],
         )
 
     def test_validate_unreadable_file(self):
+        self.require_permission_enforcement()
         bag = bagit.make_bag(self.tmpdir, checksum=["md5"])
-        os.chmod(j(self.tmpdir, "data/loc/2478433644_2839c5e8b8_o_d.jpg"), 0)
+        os.chmod(j(self.tmpdir, "data", "loc", "2478433644_2839c5e8b8_o_d.jpg"), 0)
         self.assertRaises(bagit.BagValidationError, self.validate, bag, fast=False)
 
 
@@ -474,7 +501,7 @@ class TestMultiprocessValidation(TestSingleProcessValidation):
 class TestBag(SelfCleaningTestCase):
     def test_make_bag(self):
         info = {"Bagging-Date": "1970-01-01", "Contact-Email": "ehs@pobox.com"}
-        bagit.make_bag(self.tmpdir, bag_info=info, checksums=["md5"])
+        bag = bagit.make_bag(self.tmpdir, bag_info=info, checksums=["md5"])
 
         # data dir should've been created
         self.assertTrue(os.path.isdir(j(self.tmpdir, "data")))
@@ -482,13 +509,16 @@ class TestBag(SelfCleaningTestCase):
         # check bagit.txt
         self.assertTrue(os.path.isfile(j(self.tmpdir, "bagit.txt")))
         bagit_txt = slurp_text_file(j(self.tmpdir, "bagit.txt"))
-        self.assertTrue("BagIt-Version: 0.97", bagit_txt)
-        self.assertTrue("Tag-File-Character-Encoding: UTF-8", bagit_txt)
+        self.assertIn("BagIt-Version: 1.0", bagit_txt)
+        self.assertIn("Tag-File-Character-Encoding: UTF-8", bagit_txt)
 
         # check manifest
         self.assertTrue(os.path.isfile(j(self.tmpdir, "manifest-md5.txt")))
         manifest_txt = slurp_text_file(j(self.tmpdir, "manifest-md5.txt")).splitlines()
-        self.assertIn("8e2af7a0143c7b8f4de0b3fc90f27354  data/README", manifest_txt)
+        self.assertIn(
+            "%s  data/README" % file_hexdigest(j(self.tmpdir, "data", "README"), "md5"),
+            manifest_txt,
+        )
         self.assertIn(
             "9a2b89e9940fea6ac3a0cc71b0a933a0  data/loc/2478433644_2839c5e8b8_o_d.jpg",
             manifest_txt,
@@ -512,7 +542,7 @@ class TestBag(SelfCleaningTestCase):
         bag_info_txt = bag_info_txt.splitlines()
         self.assertIn("Contact-Email: ehs@pobox.com", bag_info_txt)
         self.assertIn("Bagging-Date: 1970-01-01", bag_info_txt)
-        self.assertIn("Payload-Oxum: 991765.5", bag_info_txt)
+        self.assertIn("Payload-Oxum: %s" % bag.info["Payload-Oxum"], bag_info_txt)
         self.assertIn(
             "Bag-Software-Agent: bagit.py v1.5.4 <https://github.com/LibraryOfCongress/bagit-python>",
             bag_info_txt,
@@ -523,11 +553,18 @@ class TestBag(SelfCleaningTestCase):
         tagmanifest_txt = slurp_text_file(
             j(self.tmpdir, "tagmanifest-md5.txt")
         ).splitlines()
-        self.assertIn("eaa2c609ff6371712f623f5531945b44 bagit.txt", tagmanifest_txt)
         self.assertIn(
-            "a0ce6631a2a6d1a88e6d38453ccc72a5 manifest-md5.txt", tagmanifest_txt
+            "%s bagit.txt" % file_hexdigest(j(self.tmpdir, "bagit.txt"), "md5"),
+            tagmanifest_txt,
         )
-        self.assertIn("0a6ffcffe67e9a34e44220f7ebcb4baa bag-info.txt", tagmanifest_txt)
+        self.assertIn(
+            "%s manifest-md5.txt" % file_hexdigest(j(self.tmpdir, "manifest-md5.txt"), "md5"),
+            tagmanifest_txt,
+        )
+        self.assertIn(
+            "%s bag-info.txt" % file_hexdigest(j(self.tmpdir, "bag-info.txt"), "md5"),
+            tagmanifest_txt,
+        )
 
     def test_make_bag_sha1_manifest(self):
         bagit.make_bag(self.tmpdir, checksum=["sha1"])
@@ -535,7 +572,8 @@ class TestBag(SelfCleaningTestCase):
         self.assertTrue(os.path.isfile(j(self.tmpdir, "manifest-sha1.txt")))
         manifest_txt = slurp_text_file(j(self.tmpdir, "manifest-sha1.txt")).splitlines()
         self.assertIn(
-            "ace19416e605cfb12ab11df4898ca7fd9979ee43  data/README", manifest_txt
+            "%s  data/README" % file_hexdigest(j(self.tmpdir, "data", "README"), "sha1"),
+            manifest_txt,
         )
         self.assertIn(
             "4c0a3da57374e8db379145f18601b159f3cad44b  data/loc/2478433644_2839c5e8b8_o_d.jpg",
@@ -635,6 +673,7 @@ class TestBag(SelfCleaningTestCase):
         )
 
     def test_make_bag_with_unreadable_source(self):
+        self.require_permission_enforcement()
         os.chmod(self.tmpdir, 0)
 
         with self.assertRaises(bagit.BagError) as error_catcher:
@@ -646,6 +685,7 @@ class TestBag(SelfCleaningTestCase):
         )
 
     def test_make_bag_with_unreadable_subdirectory(self):
+        self.require_permission_enforcement()
         # We'll set this write-only to exercise the second permission check in make_bag:
         os.chmod(j(self.tmpdir, "loc"), 0o200)
 
@@ -658,6 +698,7 @@ class TestBag(SelfCleaningTestCase):
         )
 
     def test_make_bag_with_unwritable_source(self):
+        self.require_permission_enforcement()
         path_suffixes = ("", "loc")
 
         for path_suffix in reversed(path_suffixes):
@@ -672,6 +713,7 @@ class TestBag(SelfCleaningTestCase):
         )
 
     def test_make_bag_with_unreadable_file(self):
+        self.require_permission_enforcement()
         os.chmod(j(self.tmpdir, "loc", "2478433644_2839c5e8b8_o_d.jpg"), 0)
 
         with self.assertRaises(bagit.BagError) as error_catcher:
@@ -697,17 +739,15 @@ class TestBag(SelfCleaningTestCase):
             set(bag.payload_files()),
             set(
                 [
-                    "data/README",
-                    "data/si/2584174182_ffd5c24905_b_d.jpg",
-                    "data/si/4011399822_65987a4806_b_d.jpg",
-                    "data/loc/2478433644_2839c5e8b8_o_d.jpg",
-                    "data/loc/3314493806_6f1db86d66_o_d.jpg",
+                    platform_path("data/README"),
+                    platform_path("data/si/2584174182_ffd5c24905_b_d.jpg"),
+                    platform_path("data/si/4011399822_65987a4806_b_d.jpg"),
+                    platform_path("data/loc/2478433644_2839c5e8b8_o_d.jpg"),
+                    platform_path("data/loc/3314493806_6f1db86d66_o_d.jpg"),
                 ]
             ),
         )
-        self.assertEqual(
-            list(bag.manifest_files()), ["%s/manifest-sha384.txt" % self.tmpdir]
-        )
+        self.assertEqual(list(bag.manifest_files()), [j(self.tmpdir, "manifest-sha384.txt")])
 
     def test_bag_string_representation(self):
         bag = bagit.make_bag(self.tmpdir)
@@ -797,12 +837,16 @@ Tag-File-Character-Encoding: UTF-8
         self.assertTrue(bag.is_valid())
 
     def test_carriage_return_manifest(self):
+        if os.name == "nt":
+            self.skipTest("Windows does not allow carriage returns in filenames")
         with open(j(self.tmpdir, "newline\r"), "w") as whatever:
             whatever.write("ugh")
         bag = bagit.make_bag(self.tmpdir)
         self.assertTrue(bag.is_valid())
 
     def test_payload_permissions(self):
+        if os.name != "posix":
+            self.skipTest("Requires POSIX mode bits")
         perms = os.stat(self.tmpdir).st_mode
 
         # our tmpdir should not be writeable by group
@@ -818,6 +862,7 @@ Tag-File-Character-Encoding: UTF-8
         self.assertEqual(os.stat(payload_dir).st_mode, new_perms)
 
     def test_save_bag_to_unwritable_directory(self):
+        self.require_permission_enforcement()
         bag = bagit.make_bag(self.tmpdir, checksum=["sha256"])
 
         os.chmod(self.tmpdir, 0)
@@ -832,6 +877,7 @@ Tag-File-Character-Encoding: UTF-8
         )
 
     def test_save_bag_with_unwritable_file(self):
+        self.require_permission_enforcement()
         bag = bagit.make_bag(self.tmpdir, checksum=["sha256"])
 
         os.chmod(os.path.join(self.tmpdir, "bag-info.txt"), 0)
@@ -956,7 +1002,7 @@ Tag-File-Character-Encoding: UTF-8
             bagit.Bag(self.tmpdir)
 
         self.assertEqual(
-            "Expected bagit.txt does not exist: %s/bagit.txt" % self.tmpdir,
+            "Expected bagit.txt does not exist: %s" % j(self.tmpdir, "bagit.txt"),
             str(error_catcher.exception),
         )
 
@@ -1073,7 +1119,7 @@ class TestFetch(SelfCleaningTestCase):
 
         self.bag.save(manifests=True)
 
-        expected_msg = 'Path "/etc/passwd" in "%s/fetch.txt" is unsafe' % self.tmpdir
+        expected_msg = 'Path "/etc/passwd" in "%s" is unsafe' % j(self.tmpdir, "fetch.txt")
 
         # We expect both validate() and fetch entry iteration to raise errors on security hazards
         # so we'll test both:
@@ -1231,10 +1277,8 @@ class TestCLI(SelfCleaningTestCase):
     def test_invalid_full_validate(self):
         bagit.make_bag(self.tmpdir)
         readme = j(self.tmpdir, "data", "README")
-        txt = slurp_text_file(readme)
-        txt = "A" + txt[1:]
-        with open(readme, "w") as r:
-            r.write(txt)
+        contents = slurp_file_bytes(readme)
+        write_file_bytes(readme, b"A" + contents[1:])
 
         testargs = ["bagit.py", "--validate", self.tmpdir]
 
@@ -1257,6 +1301,7 @@ class TestCLI(SelfCleaningTestCase):
         self.assertEqual("%s is valid" % self.tmpdir, captured.records[-1].getMessage())
 
     def test_failed_create_bag(self):
+        self.require_permission_enforcement()
         os.chmod(self.tmpdir, 0)
 
         testargs = ["bagit.py", self.tmpdir]

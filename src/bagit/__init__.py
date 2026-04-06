@@ -946,6 +946,13 @@ class Bag(object):
             return True
         if os.path.expanduser(path) != path:
             return True
+        if os.name == "nt":
+            reserved_device_pattern = re.compile(
+                r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:[.: ].*)?$", re.IGNORECASE
+            )
+            for component in re.split(r"[\\/]+", path):
+                if component and reserved_device_pattern.match(component):
+                    return True
         real_path = os.path.realpath(os.path.join(self.path, path))
         real_path = os.path.normpath(real_path)
         bag_path = os.path.realpath(self.path)
